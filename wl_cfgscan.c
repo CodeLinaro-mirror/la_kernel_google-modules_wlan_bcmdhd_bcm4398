@@ -865,6 +865,18 @@ wl_escan_handler(struct bcm_cfg80211 *cfg, bcm_struct_cfgdev *cfgdev,
 		WL_ERR(("Invalid escan result (NULL data)\n"));
 		goto exit;
 	}
+
+	/* escan_result and bss_info structure versions needs to be updated
+	 * according to the firmware used
+	 */
+	if ((status == WLC_E_STATUS_PARTIAL || status == WLC_E_STATUS_RXBCN) &&
+		(ntoh32(e->datalen) < (WL_ESCAN_RESULTS_V109_FIXED_SIZE +
+		sizeof(wl_bss_info_v109_t)))) {
+		WL_ERR(("Invalid partial scan result event data length %d\n",
+			ntoh32(e->datalen)));
+		goto exit;
+	}
+
 #ifdef WL_BCNRECV
 	if (status == WLC_E_STATUS_RXBCN) {
 		if (cfg->bcnrecv_info.bcnrecv_state == BEACON_RECV_STARTED) {
@@ -1268,10 +1280,12 @@ exit:
 }
 
 #ifdef WL_SCHED_SCAN
-s32 wl_cfgscan_pfn_handler(struct bcm_cfg80211 *cfg, wl_pfn_scanresult_v3_1_t *pfn_scanresult)
+s32 wl_cfgscan_pfn_handler(struct bcm_cfg80211 *cfg, wl_pfn_scanresult_v3_1_t *pfn_scanresult,
+	u32 total_event_len)
 {
 	s32 err = BCME_OK;
 	wl_bss_info_v109_t *bi = NULL;
+	u32 bss_info_len = 0;
 
 	bi = (wl_bss_info_v109_t *)pfn_scanresult->bss_info;
 	if (!bi) {
@@ -1279,6 +1293,15 @@ s32 wl_cfgscan_pfn_handler(struct bcm_cfg80211 *cfg, wl_pfn_scanresult_v3_1_t *p
 			"or invalid bss_info length\n"));
 		goto exit;
 	}
+
+	/* Each of the ie_length or ie_offset can have higher limit u32 value */
+	bss_info_len = total_event_len - sizeof(wl_pfn_scanresult_v3_1_t);
+	if ((bss_info_len < bi->ie_length) || ((bss_info_len - bi->ie_length) < bi->ie_offset)) {
+		WL_ERR(("Invalid pfn scan result event data length %d ie_offset %d ie_length %d\n",
+			total_event_len, bi->ie_offset, bi->ie_length));
+		return -EINVAL;
+	}
+
 	preempt_disable();
 #ifdef ESCAN_CHANNEL_CACHE
 	add_roam_cache(cfg, bi);
@@ -1299,9 +1322,19 @@ wl_cfgscan_pfn_scanresult_handler(struct bcm_cfg80211 *cfg, bcm_struct_cfgdev *c
 {
 	s32 err = BCME_OK;
 	wl_pfn_scanresult_v3_1_t *pfn_scanresult;
+	u32 total_event_len = ntoh32(e->datalen);
 
 	WL_DBG_MEM(("event type : %d, status : %d \n",
 		ntoh32(e->event_type), ntoh32(e->status)));
+	/* pfn_scanresult and bss_info structure versions needs to be updated
+	 * according to the firmware used
+	 */
+	if (total_event_len < (sizeof(wl_pfn_scanresult_v3_1_t) +
+		sizeof(wl_bss_info_v109_t))) {
+		WL_ERR(("Invalid pfn scan result event data length %d\n",
+			total_event_len));
+		return -EINVAL;
+	}
 
 	mutex_lock(&cfg->scan_sync);
 
@@ -1312,7 +1345,7 @@ wl_cfgscan_pfn_scanresult_handler(struct bcm_cfg80211 *cfg, bcm_struct_cfgdev *c
 	}
 
 	if (cfg->sched_scan_req) {
-		err = wl_cfgscan_pfn_handler(cfg, pfn_scanresult);
+		err = wl_cfgscan_pfn_handler(cfg, pfn_scanresult, total_event_len);
 	}
 exit:
 	mutex_unlock(&cfg->scan_sync);
@@ -5313,13 +5346,17 @@ wl_cfgscan_listen_complete_work(struct work_struct *work)
 	struct bcm_cfg80211 *cfg = NULL;
 	BCM_SET_CONTAINER_OF(cfg, work, struct bcm_cfg80211, loc.work.work);
 
+	mutex_lock(&cfg->if_sync);
 	WL_ERR(("listen timeout\n"));
 	/* listen not completed. Do recovery */
 	if (!cfg->loc.in_progress) {
 		WL_ERR(("No listen in progress!\n"));
-		return;
+		goto exit;
 	}
 	wl_cfgscan_notify_listen_complete(cfg);
+
+exit:
+	mutex_unlock(&cfg->if_sync);
 }
 
 s32
@@ -6442,9 +6479,11 @@ static int wl_cfgscan_acs_parse_parameter(struct bcm_cfg80211 *cfg,
 			return 0;
 		}
 
-		/* Handle 5G band (from bw20 to bw80) */
-		/* bw80 */
-		if ((bw == 80) &&
+		/* Handle 5G band (from bw20 to bw160)
+		 * Since bw160 falls into DFS, we downgrade the bw to 80MHz,
+		 * hence handling commonly here for both 160MHz and 80MHz
+		 */
+		if (((bw == 80) || (bw == 160)) &&
 				(pParameter->vht_enabled || pParameter->he_enabled)) {
 			chspec = wf_create_chspec_from_primary(channel,
 				WL_CHANSPEC_BW_80, chspec_band, 0);
@@ -6934,7 +6973,8 @@ success:
 
 	for (i = 0; i < freq_list_len; i++) {
 		if ((parameter->freq_bands & CHSPEC_TO_WLC_BAND(p_chspec_list[i])) == 0) {
-			WL_DBG(("Skipping no matched band channel(0x%x).\n", p_chspec_list[i]));
+			WL_DBG(("Skipping no matched band channel(0x%x).\n",
+				p_chspec_list[i]));
 			continue;
 		}
 
@@ -7134,6 +7174,14 @@ wl_cfgscan_acs(struct wiphy *wiphy,
 				break;
 			}
 		}
+
+		if (req_len <= 0) {
+			ret = BCME_BADARG;
+			WL_ERR(("%s: *Error, Freq conversion resulted in (%d) no of frequencies\n",
+				__FUNCTION__, req_len));
+			break;
+		}
+
 		WL_TRACE(("%s: list_len=%d after freq_list\n", __FUNCTION__, req_len));
 
 		pReq->count = req_len;
@@ -7564,7 +7612,20 @@ wl_handle_ap_sta_mlo_concurrency(struct bcm_cfg80211 *cfg, struct net_info *mld_
 			scc_case = wl_acs_check_scc(cfg, parameter, sta_chanspecs[WLC_BAND_6G],
 				qty, pList);
 			if (scc_case) {
-				WL_DBG(("6G SCC case 0x%x\n", sta_chanspecs[WLC_BAND_6G]));
+				WL_DBG_MEM(("6G SCC case 0x%x\n", sta_chanspecs[WLC_BAND_6G]));
+			}
+		} else if (!wl_is_5g_restricted(cfg, sta_chanspecs[WLC_BAND_5G]) &&
+			(!wf_chspec_valid(sta_chanspecs[WLC_BAND_6G]) ||
+			wl_is_link_sleepable(cfg, pri_chspec, sta_chanspecs[WLC_BAND_6G]))) {
+			/*
+			 * Case: STA in EMLSR mode with primary channel as
+			 * 5G (6G channel is sleepable).
+			 * If 5G STA channel is not restricted for Softap, do SCC
+			 */
+			scc_case = wl_acs_check_scc(cfg, parameter, sta_chanspecs[WLC_BAND_5G],
+				qty, pList);
+			if (scc_case) {
+				WL_DBG_MEM(("5G SCC case 0x%x\n", sta_chanspecs[WLC_BAND_5G]));
 			}
 		} else {
 			/* If STA is non-VLP or non-PSC set to available 2G channel from list */
@@ -7584,7 +7645,7 @@ wl_handle_ap_sta_mlo_concurrency(struct bcm_cfg80211 *cfg, struct net_info *mld_
 			scc_case = wl_acs_check_scc(cfg, parameter, sta_chanspecs[WLC_BAND_5G],
 				qty, pList);
 			if (scc_case) {
-				WL_DBG(("5G SCC case 0x%x\n", sta_chanspecs[WLC_BAND_5G]));
+				WL_DBG_MEM(("5G SCC case 0x%x\n", sta_chanspecs[WLC_BAND_5G]));
 			}
 		} else {
 			/*
@@ -7607,7 +7668,7 @@ wl_handle_ap_sta_mlo_concurrency(struct bcm_cfg80211 *cfg, struct net_info *mld_
 			scc_case = wl_acs_check_scc(cfg, parameter, sta_chanspecs[WLC_BAND_2G],
 				qty, pList);
 			if (scc_case) {
-				WL_DBG(("2G SCC case 0x%x\n", sta_chanspecs[WLC_BAND_2G]));
+				WL_DBG_MEM(("2G SCC case 0x%x\n", sta_chanspecs[WLC_BAND_2G]));
 			}  else {
 				WL_ERR(("No concurrent channel in 2G. Fail ACS\n"));
 				return BCME_BADARG;
@@ -7635,7 +7696,7 @@ wl_handle_ap_sta_mlo_concurrency(struct bcm_cfg80211 *cfg, struct net_info *mld_
 		} else {
 			/* Attempt ACS with 2G band, since sta is not connected to 2G channel */
 			parameter->freq_bands &= ~(WLC_BAND_5G | WLC_BAND_6G);
-			WL_DBG(("Attempting ACS with 2G band\n"));
+			WL_DBG_MEM(("Attempting ACS with 2G band\n"));
 			return BCME_OK;
 		}
 	}
@@ -7914,4 +7975,22 @@ wl_cfgscan_get_bw_chspec(chanspec_t *chspec, u32 bw)
 			cur_chspec, *chspec, bw,
 			wf_chspec_primary20_chan(*chspec)));
 	return BCME_OK;
+}
+
+void
+wl_connected_channel_debuggability(struct bcm_cfg80211 * cfg, struct net_device * ndev)
+{
+	chanspec_t *chanspec;
+	struct ieee80211_channel *chan;
+	u32 center_freq;
+	struct wiphy *wiphy = bcmcfg_to_wiphy(cfg);
+
+	chanspec = (chanspec_t *)wl_read_prof(cfg, ndev, WL_PROF_CHAN);
+	center_freq = wl_channel_to_frequency(wf_chspec_ctlchan(*chanspec),
+			CHSPEC_BAND(*chanspec));
+
+	chan = ieee80211_get_channel(wiphy, center_freq);
+	if (chan) {
+		WL_INFORM_MEM(("Connected center_freq:%d flags:%x\n", center_freq, chan->flags));
+	}
 }

@@ -106,7 +106,7 @@ extern s32 wl_notify_gscan_event(struct bcm_cfg80211 *cfg, bcm_struct_cfgdev *cf
 extern s32 wl_cfgscan_pfn_scanresult_handler(struct bcm_cfg80211 *cfg, bcm_struct_cfgdev *cfgdev,
 	const wl_event_msg_t *e, void *data);
 extern s32 wl_cfgscan_pfn_handler(struct bcm_cfg80211 *cfg,
-	wl_pfn_scanresult_v3_1_t *pfn_scanresult);
+	wl_pfn_scanresult_v3_1_t *pfn_scanresult, u32 total_event_len);
 #endif /* WL_SCHED_SCAN */
 
 #if defined(GSCAN_SUPPORT) || defined(WL_SCHED_SCAN)
@@ -251,4 +251,6 @@ extern s32 wl_cfgscan_get_chan_info(struct bcm_cfg80211 *cfg,
 		u32 *chan_info, chanspec_t in_chspec);
 extern s32 wl_cfgscan_get_dynamic_chan_info(struct bcm_cfg80211 *cfg,
 		u32 *chan_info, chanspec_t in_chspec, u32 chan_info_flags);
+extern void wl_connected_channel_debuggability(struct bcm_cfg80211 * cfg,
+		struct net_device * ndev);
 #endif /* _wl_cfgscan_h_ */
